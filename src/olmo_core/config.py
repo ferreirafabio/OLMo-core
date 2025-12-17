@@ -190,9 +190,31 @@ class Config:
                         ]
                     )
                 ]
+            # NOTE: OmegaConf cannot reliably construct structured configs from dataclass instances
+            # that contain mappings with non-string keys (e.g. Dict[int, ...] like `block_overrides`).
+            # Workaround: convert `self` to a plain config dict (including `_CLASS_` tags), apply the
+            # dotlist merge on that dict, then reconstruct via `from_dict()` (which already includes
+            # logic to restore integer keys from digit-strings).
+            def _stringify_int_keys(obj: Any) -> Any:
+                if isinstance(obj, dict):
+                    return {
+                        (str(k) if isinstance(k, int) else k): _stringify_int_keys(v)
+                        for k, v in obj.items()
+                    }
+                elif isinstance(obj, (list, tuple)):
+                    return obj.__class__(_stringify_int_keys(v) for v in obj)
+                else:
+                    return obj
+
+            base_dict = _stringify_int_keys(self.as_dict(include_class_name=True, recurse=True))
             merge_fields = om.from_dotlist(dotlist)
-            merged = om.merge(self, merge_fields)
-            out = cast(Self, om.to_object(merged))
+            merged = om.merge(base_dict, merge_fields)
+            # OmegaConf API differs across versions; 2.0.x doesn't have `to_object()`.
+            out_dict = cast(
+                Dict[str, Any],
+                om.to_container(merged, resolve=True, enum_to_str=True),  # type: ignore[arg-type]
+            )
+            out = cast(Self, self.__class__.from_dict(out_dict))
             out.apply(lambda c: c.validate())
             return out
         except OmegaConfBaseException as e:

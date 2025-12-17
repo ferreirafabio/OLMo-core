@@ -6,14 +6,16 @@ Run the script without any arguments to see usage info. See the README for more 
 import argparse
 import fnmatch
 import logging
+import os
 import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple, cast
+from typing import Any, List, Optional, Tuple, cast
 from urllib.parse import urlparse
 
 from rich import print
+import torch
 
 from olmo_core.config import Config, DType
 from olmo_core.data import (
@@ -25,15 +27,7 @@ from olmo_core.data.types import LongDocStrategy
 from olmo_core.distributed.parallel import DataParallelType
 from olmo_core.distributed.utils import get_local_rank
 from olmo_core.exceptions import OLMoConfigurationError
-from olmo_core.internal.common import (
-    CLUSTER_TO_GPU_TYPE,
-    build_launch_config,
-    get_beaker_username,
-    get_root_dir,
-    get_work_dir,
-)
 from olmo_core.io import list_directory
-from olmo_core.launch.beaker import BeakerLaunchConfig
 from olmo_core.nn.attention import SlidingWindowAttentionConfig
 from olmo_core.nn.rope import YaRNRoPEScalingConfig
 from olmo_core.nn.transformer import TransformerBlockConfig, TransformerConfig
@@ -71,6 +65,27 @@ DEFAULT_SEQUENCE_LENGTH = 16_384
 DEFAULT_NUM_NODES = 1
 GPUS_PER_NODE = 8
 MAX_RANK_MICROBATCH_SIZE_TOKENS = 16_384  # max tokens this config can handle on an H100
+
+# Beaker/AI2 launch support is optional. For Slurm/local training we skip it entirely.
+_beaker_import_error: Optional[BaseException] = None
+try:
+    from olmo_core.internal.common import (  # type: ignore
+        CLUSTER_TO_GPU_TYPE,
+        build_launch_config,
+        get_beaker_username,
+        get_root_dir,
+        get_work_dir,
+    )
+
+    from olmo_core.launch.beaker import BeakerLaunchConfig  # type: ignore
+except BaseException as e:  # pragma: no cover
+    CLUSTER_TO_GPU_TYPE = {}  # type: ignore
+    build_launch_config = None  # type: ignore
+    get_beaker_username = None  # type: ignore
+    get_root_dir = None  # type: ignore
+    get_work_dir = None  # type: ignore
+    BeakerLaunchConfig = None  # type: ignore
+    _beaker_import_error = e
 
 
 @dataclass
@@ -204,6 +219,7 @@ def build_sft_dataset(
     tokenizer_config: TokenizerConfig,
     sequence_length: int,
     dataset_path: Optional[str],
+    work_dir: str,
 ) -> NumpyPackedFSLDatasetConfig:
     clean_path = dataset_path.rstrip("/")
     if dataset_path.startswith("gs://") or dataset_path.startswith("s3://"):
@@ -218,7 +234,7 @@ def build_sft_dataset(
     dataset = NumpyPackedFSLDatasetConfig(
         # general config
         tokenizer=tokenizer_config,
-        work_dir=get_work_dir(root_dir),
+        work_dir=work_dir,
         paths=token_id_paths,
         expand_glob=expand_glob,
         label_mask_paths=label_mask_paths,
@@ -242,7 +258,8 @@ class SFTConfig(Config):
 
     run_name: str
 
-    launch: BeakerLaunchConfig
+    # Present only for the "launch" CLI (Beaker). For local/Slurm training this is None.
+    launch: Optional[Any]
     model: TransformerConfig
     dataset: Optional[NumpyPackedFSLDatasetConfig]
     data_loader: NumpyDataLoaderConfig
@@ -269,21 +286,57 @@ class SFTConfig(Config):
         init_seed: int = 33333,
         dataset_path: Optional[str],
     ) -> "SFTConfig":
-        root_dir = get_root_dir(cluster)
-        user_name = get_beaker_username()
+        # For local/Slurm runs, Beaker isn't configured. Only require Beaker deps for "launch".
+        is_beaker_launch = cmd == "launch"
+        if is_beaker_launch and _beaker_import_error is not None:
+            raise RuntimeError(
+                "Beaker dependencies failed to import. This is only required for `launch`.\n"
+                "If you are running on Slurm, call this script with `train`.\n"
+                f"Original import error: {_beaker_import_error}"
+            )
+
+        if is_beaker_launch:
+            assert get_root_dir is not None
+            assert get_beaker_username is not None
+            root_dir = get_root_dir(cluster)
+            user_name = get_beaker_username()
+        else:
+            # Local/Slurm: write checkpoints under a local root dir.
+            root_dir = os.environ.get("OLMO_ROOT_DIR", str(Path.cwd()))
+            user_name = os.environ.get("USER", "user")
 
         tokenizer_config = TokenizerConfig.dolma2()
+        # Local/Slurm: cache in a local folder; Beaker: uses shared checkpoint bucket path.
+        if is_beaker_launch:
+            assert get_work_dir is not None
+            work_dir = get_work_dir(root_dir)
+        else:
+            work_dir = os.environ.get("OLMO_WORK_DIR", "./dataset-cache")
+
         dataset_config = build_sft_dataset(
             root_dir=root_dir,
             tokenizer_config=tokenizer_config,
             sequence_length=seq_len,
             dataset_path=dataset_path,
+            work_dir=work_dir,
         )
-        gpu_type = CLUSTER_TO_GPU_TYPE[cluster]
+        # Determine GPU type.
+        if cluster in CLUSTER_TO_GPU_TYPE:
+            gpu_type = CLUSTER_TO_GPU_TYPE[cluster]
+        else:
+            # Local/Slurm: infer from the actual device.
+            if torch.cuda.is_available():
+                gpu_type = torch.cuda.get_device_name(0)
+            else:
+                gpu_type = "unknown"
+
+        # For local/Slurm runs, infer actual world size from env (accelerate/torchrun set these).
+        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(GPUS_PER_NODE)))
+        world_size = int(os.environ.get("WORLD_SIZE", str(num_nodes * local_world_size)))
 
         bs_config = BatchSizeConfig(
             sequence_length=seq_len,
-            world_size=num_nodes * GPUS_PER_NODE,
+            world_size=world_size,
             global_batch_size_tokens=global_batch_size,
             gpu_type=gpu_type,  # used to double microbatch size for B200s
         )
@@ -291,7 +344,7 @@ class SFTConfig(Config):
             print("Batch size config (before overrides):")
             print(bs_config)
 
-        dp_shard_degree = GPUS_PER_NODE // (bs_config.cp_degree or 1)
+        dp_shard_degree = local_world_size // (bs_config.cp_degree or 1)
         if not dp_shard_degree > 0:
             raise OLMoConfigurationError(f"dp_shard_degree ({dp_shard_degree}) must be positive.")
         
@@ -314,7 +367,7 @@ class SFTConfig(Config):
             name=DataParallelType.hsdp,
             param_dtype=DType.bfloat16,
             reduce_dtype=DType.float32,
-            shard_degree=GPUS_PER_NODE  # try to keep communication w/in a node
+            shard_degree=local_world_size  # try to keep communication w/in a node
             // (bs_config.cp_degree or 1),
         )
 
@@ -394,9 +447,11 @@ class SFTConfig(Config):
         print("overrides here:")
         print(overrides)
 
-        config = SFTConfig(
-            run_name=run_name,
-            launch=build_launch_config(
+        # Only create a Beaker launch config when running `launch`.
+        launch_config = None
+        if is_beaker_launch:
+            assert build_launch_config is not None
+            launch_config = build_launch_config(
                 name=run_name,
                 root_dir=root_dir,
                 cmd=[
@@ -418,7 +473,11 @@ class SFTConfig(Config):
                 num_nodes=num_nodes,
                 budget=budget,
                 workspace=workspace,
-            ),
+            )
+
+        config = SFTConfig(
+            run_name=run_name,
+            launch=launch_config,
             model=model,
             dataset=None,
             data_loader=NumpyDataLoaderConfig(
@@ -445,7 +504,10 @@ class SFTConfig(Config):
                 max_grad_norm=1.0,
             ),
             trainer=TrainerConfig(
-                save_folder=f"{root_dir}/checkpoints/{user_name}/olmo2-7B-sft/{run_name}",
+                save_folder=os.environ.get(
+                    "OLMO_SAVE_FOLDER",
+                    f"{root_dir}/checkpoints/{str(user_name).lower()}/olmo3-7b-sft/{run_name}",
+                ),
                 load_strategy=LoadStrategy.never,  # we manually load the checkpoint below
                 checkpointer=CheckpointerConfig(
                     save_thread_count=1, load_thread_count=32, throttle_uploads=True
@@ -598,7 +660,7 @@ Examples:
     # Build the config, applying any overrides.
     config = SFTConfig.build(
         script=sys.argv[0],
-        cmd="train",
+        cmd="train" if args.cmd != "launch" else "launch",
         run_name=args.run_name,
         checkpoint=args.pretrain_checkpoint,
         cluster=args.cluster,
@@ -619,6 +681,8 @@ Examples:
     if args.cmd == "dry_run":
         pass
     elif args.cmd == "launch":
+        if config.launch is None:
+            raise RuntimeError("Launch config not built; cannot run `launch` without Beaker deps.")
         config.launch.launch(follow=args.follow)
     elif args.cmd == "train":
         try:
